@@ -168,6 +168,7 @@ jobs:
           $code = $LASTEXITCODE
           Write-Host "exit code: $code"
           if ($code -ne 2) { exit 1 }
+          exit 0
 
       - name: Package Windows asset
         shell: pwsh
