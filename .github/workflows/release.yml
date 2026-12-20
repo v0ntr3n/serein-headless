@@ -76,14 +76,17 @@ jobs:
         working-directory: serein
         run: cargo build --release -p serein-headless
 
-      - name: Smoke test (missing token exits 2)
+      - name: Smoke test (invalid session exits 2, logout clears it)
         run: |
+          echo "bad token with spaces" > /tmp/session
           set +e
-          env -u DISCORD_USER_TOKEN serein/target/release/serein-headless
+          env -u DISCORD_USER_TOKEN SESSION_FILE=/tmp/session serein/target/release/serein-headless
           code=$?
           set -e
           echo "exit code: $code"
           test "$code" -eq 2
+          SESSION_FILE=/tmp/session serein/target/release/serein-headless --logout
+          test ! -f /tmp/session
 
       - name: Package Linux assets
         run: |
@@ -159,15 +162,21 @@ jobs:
         working-directory: serein
         run: cargo build --release -p serein-headless
 
-      - name: Smoke test (missing token exits 2)
+      - name: Smoke test (invalid session exits 2, logout clears it)
         shell: pwsh
         run: |
           $ErrorActionPreference = 'Continue'
           Remove-Item Env:DISCORD_USER_TOKEN -ErrorAction SilentlyContinue
+          $session = Join-Path $env:RUNNER_TEMP "session"
+          Set-Content -Path $session -Value "bad token with spaces"
+          $env:SESSION_FILE = $session
           & serein/target/release/serein-headless.exe
           $code = $LASTEXITCODE
           Write-Host "exit code: $code"
           if ($code -ne 2) { exit 1 }
+          & serein/target/release/serein-headless.exe --logout
+          if ($LASTEXITCODE -ne 0) { exit 1 }
+          if (Test-Path $session) { exit 1 }
           exit 0
 
       - name: Package Windows asset

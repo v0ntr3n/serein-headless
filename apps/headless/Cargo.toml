@@ -7,8 +7,10 @@ publish = false
 
 [dependencies]
 client-core.workspace = true
+discord-api.workspace = true
 discord-gateway.workspace = true
 model.workspace = true
+qrcodegen.workspace = true
 serde.workspace = true
 serde_json.workspace = true
 tokio = { workspace = true, features = ["signal", "io-std"] }

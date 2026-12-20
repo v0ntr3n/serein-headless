@@ -8,6 +8,8 @@ Type=simple
 User=serein
 EnvironmentFile=/etc/serein-headless.env
 ExecStart=/usr/local/bin/serein-headless
+StateDirectory=serein-headless
+Environment=SESSION_FILE=/var/lib/serein-headless/session
 StandardOutput=append:/var/log/serein-headless.ndjson
 StandardError=journal
 Restart=on-failure

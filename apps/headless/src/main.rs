@@ -1,16 +1,23 @@
 //! Headless listener for one Discord channel, built on Serein's existing Gateway session.
 //!
-//! Configuration is environment-only: `DISCORD_USER_TOKEN` (required, never logged), the
-//! optional `TARGET_GUILD_ID` / `TARGET_CHANNEL_ID` overrides, and optional Telegram
-//! forwarding via `TELEGRAM_BOT_TOKEN` + `TELEGRAM_CHAT_ID` (both or neither; the bot
-//! token is never logged). Matching messages are written to stdout as one NDJSON record
-//! per line; status and errors go to stderr.
+//! Authentication, in precedence order: `DISCORD_USER_TOKEN` from the environment, a
+//! saved session file, or QR sign-in (`--login-qr` / `LOGIN_QR=1` forces it; the scanned
+//! session is saved so restarts need no scan). Tokens are never logged. Other
+//! configuration is environment-only: the optional `TARGET_GUILD_ID` /
+//! `TARGET_CHANNEL_ID` overrides, and optional Telegram forwarding via
+//! `TELEGRAM_BOT_TOKEN` + `TELEGRAM_CHAT_ID` (both or neither; the bot token is never
+//! logged). Matching messages are written to stdout as one NDJSON record per line;
+//! status, errors and the QR code go to stderr.
 
 use client_core::{Event, auth::SessionSecret};
+use discord_api::login::{Exchange, LoginApi};
+use discord_gateway::remote_auth::{Progress, RemoteAuth, Stop};
 use model::{AccountKind, Message};
 use serde::Serialize;
 use std::{
-	env,
+	env, fs,
+	io::Write as _,
+	path::{Path, PathBuf},
 	process::ExitCode,
 	sync::{
 		Arc,
@@ -91,37 +98,295 @@ fn parse_id(name: &str, default: u64) -> Result<u64, String> {
 	}
 }
 
-fn load_config() -> Result<(Config, SessionSecret), String> {
-	let token = match env::var("DISCORD_USER_TOKEN") {
-		Err(env::VarError::NotPresent) => {
-			return Err(
-				"DISCORD_USER_TOKEN is not set; export an existing user account token".to_owned(),
-			);
+const USAGE: &str = "usage: serein-headless [--login-qr | --logout]\n\
+	--login-qr  sign in by QR code now and save the session for restarts\n\
+	--logout    delete the saved session file and exit\n\
+	environment: DISCORD_USER_TOKEN, LOGIN_QR=1, SESSION_FILE, TARGET_GUILD_ID,\n\
+	TARGET_CHANNEL_ID, TELEGRAM_BOT_TOKEN + TELEGRAM_CHAT_ID";
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Action {
+	Run { force_qr: bool },
+	Logout,
+	Help,
+}
+
+fn parse_args<I: Iterator<Item = String>>(args: I) -> Result<Action, String> {
+	let mut action = Action::Run { force_qr: false };
+	for arg in args {
+		let next = match arg.as_str() {
+			"--login-qr" => Action::Run { force_qr: true },
+			"--logout" => Action::Logout,
+			"--help" | "-h" => Action::Help,
+			other => return Err(format!("unknown argument {other:?}\n{USAGE}")),
+		};
+		if action != (Action::Run { force_qr: false }) && next != action {
+			return Err(format!("conflicting arguments\n{USAGE}"));
 		}
+		action = next;
+	}
+	Ok(action)
+}
+
+fn parse_login_qr(value: Option<&str>) -> Result<bool, String> {
+	match value.map(str::trim) {
+		None | Some("" | "0" | "false" | "no" | "off") => Ok(false),
+		Some("1" | "true" | "yes" | "on") => Ok(true),
+		Some(_) => Err("LOGIN_QR must be 1/true/yes/on or 0/false/no/off".to_owned()),
+	}
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum AuthSource {
+	EnvToken,
+	SessionFile,
+	Qr,
+}
+
+/// Precedence: a forced QR sign-in wins, then the environment token, then the saved
+/// session, and only then an interactive QR sign-in.
+fn select_auth(force_qr: bool, env_token: bool, session_file: bool) -> AuthSource {
+	if force_qr {
+		AuthSource::Qr
+	} else if env_token {
+		AuthSource::EnvToken
+	} else if session_file {
+		AuthSource::SessionFile
+	} else {
+		AuthSource::Qr
+	}
+}
+
+/// `SESSION_FILE` wins; under systemd the state directory is next; otherwise the
+/// working directory, so a manual first run saves beside wherever it was started.
+fn session_path_from(session_file: Option<&str>, state_directory: Option<&str>) -> PathBuf {
+	if let Some(path) = session_file.map(str::trim).filter(|path| !path.is_empty()) {
+		return PathBuf::from(path);
+	}
+	if let Some(dir) = state_directory
+		.and_then(|dirs| dirs.split(':').next())
+		.map(str::trim)
+		.filter(|dir| !dir.is_empty())
+	{
+		return Path::new(dir).join("session");
+	}
+	PathBuf::from("serein-headless.session")
+}
+
+fn session_path() -> Result<PathBuf, String> {
+	let read = |name: &str| match env::var(name) {
+		Err(env::VarError::NotPresent) => Ok(None),
+		Err(env::VarError::NotUnicode(_)) => Err(format!("{name} is not valid Unicode")),
+		Ok(value) => Ok(Some(value)),
+	};
+	Ok(session_path_from(
+		read("SESSION_FILE")?.as_deref(),
+		read("STATE_DIRECTORY")?.as_deref(),
+	))
+}
+
+fn load_session(path: &Path) -> Result<SessionSecret, String> {
+	let invalid = || {
+		format!(
+			"saved session in {} is unreadable or invalid; run with --logout to delete it, \
+			 or --login-qr to sign in again",
+			path.display()
+		)
+	};
+	let token = fs::read_to_string(path).map_err(|_| invalid())?;
+	SessionSecret::from_owner_input(token.trim().to_owned()).map_err(|_| invalid())
+}
+
+/// Atomic (temp file + rename), owner-only on Unix. The file holds the raw token:
+/// whoever can read it owns the account, so it is never written world-readable.
+fn save_session(path: &Path, secret: &SessionSecret) -> std::io::Result<()> {
+	if let Some(parent) = path
+		.parent()
+		.filter(|parent| !parent.as_os_str().is_empty())
+	{
+		fs::create_dir_all(parent)?;
+		#[cfg(unix)]
+		{
+			use std::os::unix::fs::PermissionsExt as _;
+			let _ = fs::set_permissions(parent, fs::Permissions::from_mode(0o700));
+		}
+	}
+	let temp = path.with_extension(format!("tmp{}", std::process::id()));
+	let write = || -> std::io::Result<()> {
+		let mut options = fs::OpenOptions::new();
+		options.write(true).create(true).truncate(true);
+		#[cfg(unix)]
+		{
+			use std::os::unix::fs::OpenOptionsExt as _;
+			options.mode(0o600);
+		}
+		let mut file = options.open(&temp)?;
+		file.write_all(secret.expose().as_bytes())?;
+		file.write_all(b"\n")?;
+		file.sync_all()
+	};
+	if let Err(error) = write() {
+		let _ = fs::remove_file(&temp);
+		return Err(error);
+	}
+	// Windows rename cannot replace an existing file; Unix rename can and must, so the
+	// old session is never briefly missing there.
+	#[cfg(not(unix))]
+	let _ = fs::remove_file(path);
+	fs::rename(&temp, path).inspect_err(|_| {
+		let _ = fs::remove_file(&temp);
+	})
+}
+
+/// Terminal QR: two module rows per text row via half blocks, four-module quiet zone.
+/// Dark modules are full/half blocks; the caller paints black-on-white with ANSI so the
+/// code scans regardless of the terminal theme.
+fn render_qr(url: &str) -> Result<Vec<String>, String> {
+	let code = qrcodegen::QrCode::encode_text(url, qrcodegen::QrCodeEcc::Medium)
+		.map_err(|_| "could not render the QR code".to_owned())?;
+	let size = code.size();
+	let quiet = 4;
+	let module =
+		|x: i32, y: i32| (0..size).contains(&x) && (0..size).contains(&y) && code.get_module(x, y);
+	let mut lines = Vec::new();
+	let mut y = -quiet;
+	while y < size + quiet {
+		let mut line = String::new();
+		for x in -quiet..size + quiet {
+			line.push(match (module(x, y), module(x, y + 1)) {
+				(true, true) => '\u{2588}',
+				(true, false) => '\u{2580}',
+				(false, true) => '\u{2584}',
+				(false, false) => ' ',
+			});
+		}
+		lines.push(line);
+		y += 2;
+	}
+	Ok(lines)
+}
+
+fn show_qr(url: &str) {
+	eprintln!("serein-headless: scan this QR code with the Discord app to sign in:");
+	match render_qr(url) {
+		Ok(lines) => {
+			for line in lines {
+				eprintln!("\x1b[47m\x1b[30m{line}\x1b[0m");
+			}
+		}
+		Err(message) => eprintln!("serein-headless: {message}"),
+	}
+	eprintln!("serein-headless: or open {url}");
+	eprintln!("serein-headless: waiting for scan...");
+}
+
+/// One bounded QR sign-in: expired codes renew a few times, a captcha challenge cannot
+/// be solved headless and is reported, never bypassed.
+async fn qr_login() -> Result<SessionSecret, String> {
+	const MAX_CODES: u32 = 5;
+	for attempt in 1..=MAX_CODES {
+		let auth = tokio::task::spawn_blocking(RemoteAuth::new)
+			.await
+			.map_err(|_| "QR sign-in key generation failed".to_owned())?
+			.map_err(stop_message)?;
+		let progress = |progress| match progress {
+			Progress::Code(url) => show_qr(&url),
+			Progress::Scanned(Some(account)) => {
+				eprintln!(
+					"serein-headless: scanned by {}; confirm on the phone to finish",
+					account.name
+				);
+			}
+			Progress::Scanned(None) => {
+				eprintln!("serein-headless: scanned; confirm on the phone to finish");
+			}
+		};
+		let ticket = match auth.approve(progress).await {
+			Ok(ticket) => ticket,
+			Err(Stop::Expired) if attempt < MAX_CODES => {
+				eprintln!("serein-headless: QR code expired; showing a fresh one");
+				continue;
+			}
+			Err(Stop::Expired) => {
+				return Err(format!(
+					"QR sign-in expired {MAX_CODES} times without a scan; run again when ready"
+				));
+			}
+			Err(stop) => return Err(stop_message(stop)),
+		};
+		eprintln!("serein-headless: approved; finishing sign-in");
+		let api = LoginApi::new().map_err(|_| "could not start QR sign-in exchange".to_owned())?;
+		return match api.remote_auth(&ticket, None).await {
+			Ok(Exchange::Encrypted(encrypted)) => auth.open_token(&encrypted).ok_or_else(|| {
+				"Discord approved QR sign-in but its answer could not be opened".to_owned()
+			}),
+			Ok(Exchange::Captcha(_)) => Err(
+				"Discord asked for a captcha, which cannot be solved headless; \
+				 retry later or set DISCORD_USER_TOKEN"
+					.to_owned(),
+			),
+			Err(error) => Err(format!("QR sign-in exchange failed: {error}")),
+		};
+	}
+	unreachable!("the bounded loop always returns")
+}
+
+fn stop_message(stop: Stop) -> String {
+	match stop {
+		Stop::Cancelled => "QR sign-in was declined on the phone".to_owned(),
+		Stop::Expired => "QR sign-in expired before it was scanned".to_owned(),
+		Stop::Failed(message) => message.to_owned(),
+	}
+}
+
+async fn load_config(force_qr: bool) -> Result<(Config, SessionSecret), String> {
+	// Validate the rest of the configuration before authentication so a half-configured
+	// Telegram setup reports itself instead of after a QR scan.
+	let telegram = telegram_config_from_env()?;
+	let config = Config {
+		guild_id: parse_id("TARGET_GUILD_ID", DEFAULT_GUILD_ID)?,
+		channel_id: parse_id("TARGET_CHANNEL_ID", DEFAULT_CHANNEL_ID)?,
+		telegram,
+	};
+	let env_token = match env::var("DISCORD_USER_TOKEN") {
+		Err(env::VarError::NotPresent) => None,
 		Err(env::VarError::NotUnicode(_)) => {
 			return Err("DISCORD_USER_TOKEN is not valid Unicode".to_owned());
 		}
-		Ok(value) if value.trim().is_empty() => {
-			return Err(
-				"DISCORD_USER_TOKEN is empty; export an existing user account token".to_owned(),
-			);
-		}
-		Ok(value) => value,
+		Ok(value) if value.trim().is_empty() => None,
+		Ok(value) => Some(value),
 	};
-	// Validate the rest of the configuration before the token so a half-configured
-	// Telegram setup reports itself instead of a token error.
-	let telegram = telegram_config_from_env()?;
-	// Rejects bot/bearer prefixes and malformed values; the token itself is never printed.
-	let secret = SessionSecret::from_owner_input(token)
-		.map_err(|_| "DISCORD_USER_TOKEN is not a valid user session token".to_owned())?;
-	Ok((
-		Config {
-			guild_id: parse_id("TARGET_GUILD_ID", DEFAULT_GUILD_ID)?,
-			channel_id: parse_id("TARGET_CHANNEL_ID", DEFAULT_CHANNEL_ID)?,
-			telegram,
-		},
-		secret,
-	))
+	let path = session_path()?;
+	let secret = match select_auth(force_qr, env_token.is_some(), path.is_file()) {
+		AuthSource::EnvToken => SessionSecret::from_owner_input(env_token.expect("checked above"))
+			.map_err(|_| "DISCORD_USER_TOKEN is not a valid user session token".to_owned())?,
+		AuthSource::SessionFile => {
+			eprintln!(
+				"serein-headless: using saved session from {}",
+				path.display()
+			);
+			load_session(&path)?
+		}
+		AuthSource::Qr => {
+			let secret = tokio::select! {
+				result = qr_login() => result?,
+				() = shutdown_signal() => return Err("QR sign-in interrupted".to_owned()),
+			};
+			match save_session(&path, &secret) {
+				Ok(()) => eprintln!(
+					"serein-headless: signed in; session saved to {} (keep it private: it is full account access)",
+					path.display()
+				),
+				Err(error) => eprintln!(
+					"serein-headless: signed in, but saving the session to {} failed ({error}); \
+					 this run continues, the next start will need QR again",
+					path.display()
+				),
+			}
+			secret
+		}
+	};
+	Ok((config, secret))
 }
 
 #[derive(Serialize)]
@@ -383,7 +648,62 @@ async fn shutdown_signal() {
 
 #[tokio::main]
 async fn main() -> ExitCode {
-	let (config, secret) = match load_config() {
+	let action = match parse_args(env::args().skip(1)) {
+		Ok(action) => action,
+		Err(message) => {
+			eprintln!("serein-headless: {message}");
+			return ExitCode::from(2);
+		}
+	};
+	let force_qr = match action {
+		Action::Help => {
+			println!("{USAGE}");
+			return ExitCode::SUCCESS;
+		}
+		Action::Logout => {
+			let path = match session_path() {
+				Ok(path) => path,
+				Err(message) => {
+					eprintln!("serein-headless: {message}");
+					return ExitCode::from(2);
+				}
+			};
+			return match fs::remove_file(&path) {
+				Ok(()) => {
+					eprintln!("serein-headless: deleted saved session {}", path.display());
+					ExitCode::SUCCESS
+				}
+				Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+					eprintln!("serein-headless: no saved session at {}", path.display());
+					ExitCode::SUCCESS
+				}
+				Err(error) => {
+					eprintln!(
+						"serein-headless: could not delete saved session {}: {error}",
+						path.display()
+					);
+					ExitCode::FAILURE
+				}
+			};
+		}
+		Action::Run { force_qr } => {
+			let login_qr = match env::var("LOGIN_QR") {
+				Err(env::VarError::NotPresent) => parse_login_qr(None),
+				Err(env::VarError::NotUnicode(_)) => {
+					Err("LOGIN_QR is not valid Unicode".to_owned())
+				}
+				Ok(value) => parse_login_qr(Some(&value)),
+			};
+			match login_qr {
+				Ok(login_qr) => force_qr || login_qr,
+				Err(message) => {
+					eprintln!("serein-headless: {message}");
+					return ExitCode::from(2);
+				}
+			}
+		}
+	};
+	let (config, secret) = match load_config(force_qr).await {
 		Ok(loaded) => loaded,
 		Err(message) => {
 			eprintln!("serein-headless: {message}");
@@ -530,6 +850,78 @@ mod tests {
 		assert_eq!(parsed.chat_id, -100123);
 		assert!(parse_telegram_config(Some("token".into()), Some("0".into())).is_err());
 		assert!(parse_telegram_config(Some("token".into()), Some("abc".into())).is_err());
+	}
+
+	#[test]
+	fn auth_precedence_is_forced_qr_then_env_then_session_then_qr() {
+		assert_eq!(select_auth(true, true, true), AuthSource::Qr);
+		assert_eq!(select_auth(false, true, true), AuthSource::EnvToken);
+		assert_eq!(select_auth(false, false, true), AuthSource::SessionFile);
+		assert_eq!(select_auth(false, false, false), AuthSource::Qr);
+	}
+
+	#[test]
+	fn args_and_login_qr_env_parse_strictly() {
+		let parse = |args: &[&str]| parse_args(args.iter().map(|arg| (*arg).to_owned()));
+		assert_eq!(parse(&[]), Ok(Action::Run { force_qr: false }));
+		assert_eq!(parse(&["--login-qr"]), Ok(Action::Run { force_qr: true }));
+		assert_eq!(parse(&["--logout"]), Ok(Action::Logout));
+		assert!(parse(&["--login-qr", "--logout"]).is_err());
+		assert!(parse(&["--nope"]).is_err());
+		assert_eq!(parse_login_qr(None), Ok(false));
+		assert_eq!(parse_login_qr(Some("1")), Ok(true));
+		assert_eq!(parse_login_qr(Some(" off ")), Ok(false));
+		assert!(parse_login_qr(Some("maybe")).is_err());
+	}
+
+	#[test]
+	fn session_path_prefers_explicit_then_state_directory() {
+		assert_eq!(
+			session_path_from(Some("/tmp/s"), Some("/var/lib/x")),
+			PathBuf::from("/tmp/s")
+		);
+		assert_eq!(
+			session_path_from(None, Some("/var/lib/x:/var/lib/y")),
+			PathBuf::from("/var/lib/x/session")
+		);
+		assert_eq!(
+			session_path_from(Some(" "), None),
+			PathBuf::from("serein-headless.session")
+		);
+	}
+
+	#[test]
+	fn session_file_round_trips_owner_only() {
+		let dir = env::temp_dir().join(format!("serein-headless-test-{}", std::process::id()));
+		let path = dir.join("nested/session");
+		let secret = SessionSecret::from_owner_input("synthetic-token.not-a-credential".to_owned())
+			.expect("synthetic token shape");
+		save_session(&path, &secret).expect("save");
+		assert_eq!(load_session(&path).expect("load").expose(), secret.expose());
+		#[cfg(unix)]
+		{
+			use std::os::unix::fs::PermissionsExt as _;
+			let mode = fs::metadata(&path).expect("metadata").permissions().mode();
+			assert_eq!(mode & 0o777, 0o600);
+		}
+		fs::write(&path, "not a token with spaces").expect("corrupt");
+		assert!(load_session(&path).is_err());
+		let _ = fs::remove_dir_all(&dir);
+	}
+
+	#[test]
+	fn qr_rendering_has_quiet_zone_and_square_modules() {
+		let lines = render_qr("https://discord.com/ra/AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA")
+			.expect("render");
+		let width = lines[0].chars().count();
+		assert!(
+			width >= 29 + 8,
+			"at least version 3 plus quiet zone: {width}"
+		);
+		assert!(lines.iter().all(|line| line.chars().count() == width));
+		// Top quiet rows are blank; some row carries dark modules.
+		assert!(lines[0].trim().is_empty() && lines[1].trim().is_empty());
+		assert!(lines.iter().any(|line| line.contains('\u{2588}')));
 	}
 
 	#[test]

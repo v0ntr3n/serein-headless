@@ -1,12 +1,12 @@
 # serein-headless
 
-Headless Discord channel listener built on [Serein](https://github.com/ViceVerse-cz/Serein): reuses its `discord-gateway`/`client-core`/`model` crates, filters one target channel on the hot path, and emits single-line NDJSON. No token is included anywhere in this repository.
+Headless Discord channel listener built on [Serein](https://github.com/ViceVerse-cz/Serein): reuses its `discord-gateway`/`discord-api`/`client-core`/`model` crates, filters one target channel on the hot path, and emits single-line NDJSON. No token is included anywhere in this repository.
 
 ## Contents
 
 - `serein-headless.service` — systemd unit (NDJSON to `/var/log/serein-headless.ndjson`, errors to journal).
 - `serein-headless.env.example` — token + target guild/channel IDs.
-- `install.sh` — creates the `serein` system user, installs binary/unit/log file, enables the service, and only starts it once a real token is in place.
+- `install.sh` — creates the `serein` system user and state directory, installs binary/unit/log file, enables the service, and starts it once a saved QR session or a real token is in place.
 - `apps/headless/` + `workspace.patch` — the source change, to rebuild or commit elsewhere.
 
 ## Deploy
@@ -15,11 +15,40 @@ Build the binary first (below), place it next to `install.sh` as `./serein-headl
 
 ```sh
 sudo ./install.sh
-sudoedit /etc/serein-headless.env   # replace REPLACE_ME, keep mode 0600
+sudo -u serein /usr/local/bin/serein-headless --login-qr   # scan once with the Discord app
 sudo systemctl start serein-headless
 journalctl -u serein-headless -f
 tail -f /var/log/serein-headless.ndjson
 ```
+
+## QR login (no manual token)
+
+First run, sign in by scanning a QR code; the session is saved and every later
+start (including systemd restarts and reboots) reuses it — scan once, it runs
+on the VPS from then on.
+
+```sh
+sudo -u serein /usr/local/bin/serein-headless --login-qr
+# QR code + https://discord.com/ra/... URL appear on stderr; scan with the
+# Discord mobile app and confirm. The listener starts immediately after.
+sudo systemctl start serein-headless
+```
+
+On Windows, run `serein-headless-x86_64-windows.exe --login-qr` in a terminal;
+the session is saved to `.\serein-headless.session` beside the working
+directory (or `SESSION_FILE` if set).
+
+Authentication precedence: `DISCORD_USER_TOKEN` if set, else the saved session
+file, else QR sign-in. `--login-qr` (or `LOGIN_QR=1`) forces a fresh QR
+sign-in and overwrites the saved session; `--logout` deletes it. Expired codes
+renew automatically a few times. If Discord asks for a captcha, headless login
+cannot solve it — retry later or use the env token.
+
+The session file (`/var/lib/serein-headless/session` under systemd,
+`SESSION_FILE` to override) contains the account token: **whoever can read it
+has full account access**. It is written owner-only (0600) in a 0700 state
+directory; keep it that way, never commit or share it. Deleting it
+(`--logout`) or changing the Discord password revokes the saved session.
 
 ## Telegram forwarding (optional)
 
