@@ -807,6 +807,16 @@ async fn load_config(force_qr: bool) -> Result<(Config, SessionSecret), String> 
 		telegram,
 		captcha_port: captcha_port_from_env()?,
 	};
+	// Adopt Discord's current web build before anything identifies itself, as
+	// the desktop client does by loading its page first. Without this the QR
+	// exchange's super-properties and the Gateway identify would report the
+	// stale fallback build number baked into client-core. Best effort: a
+	// failed read keeps the fallback and startup continues.
+	discord_api::ensure_build_number().await;
+	eprintln!(
+		"serein-headless: client_build_number {}",
+		client_core::fingerprint::client_build_number()
+	);
 	let env_token = match env::var("DISCORD_USER_TOKEN") {
 		Err(env::VarError::NotPresent) => None,
 		Err(env::VarError::NotUnicode(_)) => {
@@ -1169,6 +1179,21 @@ async fn main() -> ExitCode {
 			return ExitCode::from(2);
 		}
 	};
+	let secret = Arc::new(secret);
+	// Ask Discord for this device's installation ID before the Gateway
+	// identifies, mirroring desktop ordering, so identify properties carry it
+	// when issued. Best effort and bounded inside ensure_installation; the
+	// value itself is never logged, only whether one is present.
+	match discord_api::DiscordApi::new(Arc::clone(&secret)) {
+		Ok(api) => api.ensure_installation().await,
+		Err(_) => eprintln!(
+			"serein-headless: could not build REST client for installation check; continuing"
+		),
+	}
+	eprintln!(
+		"serein-headless: installation_id present: {}",
+		client_core::fingerprint::installation_id().is_some()
+	);
 	eprintln!(
 		"serein-headless: listening on guild {} channel {}{}",
 		config.guild_id,
@@ -1237,7 +1262,7 @@ async fn main() -> ExitCode {
 	// No member-list subscription: keep the sender alive for the session's lifetime.
 	let (_subscriptions, subscription_receiver) = watch::channel(None);
 	let mut gateway = tokio::spawn(discord_gateway::run(
-		Arc::new(secret),
+		secret,
 		discord_gateway::GATEWAY_URL.to_owned(),
 		subscription_receiver,
 		emit,

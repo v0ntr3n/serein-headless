@@ -77,6 +77,16 @@ serein-headless: open http://127.0.0.1:<port>/<random>/ in a browser and solve i
   erroring, there is nothing to fix locally — close the tab, wait, and retry
   QR sign-in later, or fall back to `DISCORD_USER_TOKEN`.
 
+At startup the program first adopts Discord's current web
+`client_build_number` (the same read the desktop client makes by loading its
+page) before the QR exchange and before the Gateway identify, and after
+sign-in it asks Discord for an `installation_id` so the identify properties
+carry one when issued — mirroring Serein desktop ordering instead of
+reporting the stale fallback build number baked into the library. Both steps
+are best-effort (startup continues without them) and the adopted build number
+plus whether an installation ID is present are logged to stderr; the ID value
+itself is never logged.
+
 The session file (`/var/lib/serein-headless/session` under systemd,
 `SESSION_FILE` to override) contains the account token: **whoever can read it
 has full account access**. It is written owner-only (0600) in a 0700 state

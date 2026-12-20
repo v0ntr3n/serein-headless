@@ -221,7 +221,7 @@ jobs:
           gh release create "$TAG" \
             --repo "$GITHUB_REPOSITORY" \
             --title "serein-headless $TAG" \
-            --notes "Headless Discord channel listener built on Serein (pinned ${SEREIN_REF}). Assets: x86_64 Linux binary, x86_64 Windows binary (.exe, unsigned), deploy bundle (Linux binary + systemd unit + install script), SHA256SUMS.txt. No token included; set DISCORD_USER_TOKEN in the env file / environment on your machine." \
+            --notes "Headless Discord channel listener built on Serein (pinned ${SEREIN_REF}). QR sign-in captcha challenges are shown on a one-shot localhost page for the owner to solve (SSH tunnel from a VPS; see README), and startup adopts the current client_build_number and installation_id before identify. Assets: x86_64 Linux binary, x86_64 Windows binary (.exe, unsigned), deploy bundle (Linux binary + systemd unit + install script), SHA256SUMS.txt. No token included; set DISCORD_USER_TOKEN in the env file / environment on your machine." \
             dist/serein-headless-x86_64-linux \
             dist/serein-headless-x86_64-windows.exe \
             dist/serein-headless-deploy.tar.gz \
