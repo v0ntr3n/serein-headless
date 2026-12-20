@@ -12,6 +12,7 @@ model.workspace = true
 serde.workspace = true
 serde_json.workspace = true
 tokio = { workspace = true, features = ["signal", "io-std"] }
+wreq.workspace = true
 
 [lints]
 workspace = true

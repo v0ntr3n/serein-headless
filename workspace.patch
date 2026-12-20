@@ -1,8 +1,8 @@
 diff --git a/Cargo.lock b/Cargo.lock
-index 1c97e791..dd11c98d 100644
+index 1c97e791..df3e011f 100644
 --- a/Cargo.lock
 +++ b/Cargo.lock
-@@ -6406,6 +6406,18 @@ dependencies = [
+@@ -6406,6 +6406,19 @@ dependencies = [
   "serde_json",
  ]
  
@@ -16,6 +16,7 @@ index 1c97e791..dd11c98d 100644
 + "serde",
 + "serde_json",
 + "tokio",
++ "wreq",
 +]
 +
  [[package]]

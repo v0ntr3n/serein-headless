@@ -21,6 +21,32 @@ journalctl -u serein-headless -f
 tail -f /var/log/serein-headless.ndjson
 ```
 
+## Telegram forwarding (optional)
+
+Set both variables in the env file to also forward every matched message to a
+Telegram chat as plain text (content, embeds, attachment links). Leave both
+empty to keep NDJSON-only output. Setting only one is a startup error.
+
+```sh
+TELEGRAM_BOT_TOKEN=<token from @BotFather>
+TELEGRAM_CHAT_ID=<numeric chat id>
+```
+
+Setup:
+
+1. Message [@BotFather](https://t.me/BotFather) on Telegram, send `/newbot`,
+   and copy the bot token it gives you.
+2. Open your new bot and send it `/start` — a bot cannot message you first.
+3. Get your chat id: open
+   `https://api.telegram.org/bot<TELEGRAM_BOT_TOKEN>/getUpdates` in a browser
+   and read `result[0].message.chat.id`. For a group, add the bot to the group,
+   send a message there, and read the (negative) group chat id the same way.
+4. Put both values in `/etc/serein-headless.env` (mode 0600) and restart:
+   `sudo systemctl restart serein-headless`.
+
+Forwarding runs on its own bounded queue, so a slow Telegram API never delays
+the NDJSON output; failures are logged to the journal without the bot token.
+
 ## Rebuild from source instead
 
 In a clean Serein clone:
