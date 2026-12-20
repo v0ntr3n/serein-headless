@@ -7,9 +7,15 @@
 //! `TARGET_CHANNEL_ID` overrides, and optional Telegram forwarding via
 //! `TELEGRAM_BOT_TOKEN` + `TELEGRAM_CHAT_ID` (both or neither; the bot token is never
 //! logged). Matching messages are written to stdout as one NDJSON record per line;
-//! status, errors and the QR code go to stderr.
+//! status, errors and the QR code go to stderr. If Discord answers the QR exchange
+//! with a captcha, it is shown to the owner on a one-shot localhost page (see
+//! `CAPTCHA_PORT`) to solve in a browser; it is never solved automatically.
 
-use client_core::{Event, auth::SessionSecret};
+use client_core::{
+	Event,
+	auth::SessionSecret,
+	captcha::{Challenge, Solution, Solved},
+};
 use discord_api::login::{Exchange, LoginApi};
 use discord_gateway::remote_auth::{Progress, RemoteAuth, Stop};
 use model::{AccountKind, Message};
@@ -45,6 +51,7 @@ struct Config {
 	guild_id: u64,
 	channel_id: u64,
 	telegram: Option<TelegramConfig>,
+	captcha_port: u16,
 }
 
 /// Telegram forwarding is opt-in: both variables set enables it, neither keeps the
@@ -102,7 +109,7 @@ const USAGE: &str = "usage: serein-headless [--login-qr | --logout]\n\
 	--login-qr  sign in by QR code now and save the session for restarts\n\
 	--logout    delete the saved session file and exit\n\
 	environment: DISCORD_USER_TOKEN, LOGIN_QR=1, SESSION_FILE, TARGET_GUILD_ID,\n\
-	TARGET_CHANNEL_ID, TELEGRAM_BOT_TOKEN + TELEGRAM_CHAT_ID";
+	TARGET_CHANNEL_ID, TELEGRAM_BOT_TOKEN + TELEGRAM_CHAT_ID, CAPTCHA_PORT";
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum Action {
@@ -280,9 +287,450 @@ fn show_qr(url: &str) {
 	eprintln!("serein-headless: waiting for scan...");
 }
 
-/// One bounded QR sign-in: expired codes renew a few times, a captcha challenge cannot
-/// be solved headless and is reported, never bypassed.
-async fn qr_login() -> Result<SessionSecret, String> {
+/// `CAPTCHA_PORT` picks the localhost port for the one-shot captcha page; unset or
+/// `0` asks the OS for an ephemeral port. Validated before any QR scan so a typo
+/// fails fast instead of after the phone approval.
+fn parse_captcha_port(value: Option<&str>) -> Result<u16, String> {
+	match value.map(str::trim) {
+		None | Some("") => Ok(0),
+		Some(value) => value.parse::<u16>().map_err(|_| {
+			"CAPTCHA_PORT must be a port number from 0 to 65535 (0 picks a free port)".to_owned()
+		}),
+	}
+}
+
+fn captcha_port_from_env() -> Result<u16, String> {
+	match env::var("CAPTCHA_PORT") {
+		Err(env::VarError::NotPresent) => parse_captcha_port(None),
+		Err(env::VarError::NotUnicode(_)) => Err("CAPTCHA_PORT is not valid Unicode".to_owned()),
+		Ok(value) => parse_captcha_port(Some(&value)),
+	}
+}
+
+/// Bounds for the hand-rolled HTTP server: headers and body each fit in 16 KiB
+/// (a captcha solution is at most 8 KiB, so this leaves ample room).
+const CAPTCHA_HTTP_LIMIT: usize = 16 * 1024;
+
+const CAPTCHA_CSP: &str = "default-src 'none'; \
+	script-src 'unsafe-inline' https://hcaptcha.com https://*.hcaptcha.com; \
+	frame-src https://hcaptcha.com https://*.hcaptcha.com; \
+	connect-src 'self' https://hcaptcha.com https://*.hcaptcha.com; \
+	style-src 'unsafe-inline' https://hcaptcha.com https://*.hcaptcha.com; \
+	img-src data: https://hcaptcha.com https://*.hcaptcha.com; \
+	base-uri 'none'; form-action 'none'";
+
+/// The page the owner opens to solve Discord's hCaptcha challenge themselves.
+/// Mirrors the desktop captcha page (`crates/platform/src/captcha.html`/`.js`):
+/// explicit render, `setData` for rqdata, execute-on-click when invisible, and the
+/// same solution length/charset validation. The only difference is delivery: the
+/// solution is POSTed back to this same capability path instead of over IPC.
+/// Challenge material reaches the page only as JSON with `<` escaped, so it can
+/// never break out of the inline script element.
+fn captcha_page(sitekey: &str, rqdata: Option<&str>, invisible: bool) -> String {
+	let config = serde_json::json!({
+		"sitekey": sitekey,
+		"rqdata": rqdata,
+		"invisible": invisible,
+	})
+	.to_string()
+	.replace('<', "\\u003c")
+	.replace('>', "\\u003e")
+	.replace('&', "\\u0026")
+	.replace('\u{2028}', "\\u2028")
+	.replace('\u{2029}', "\\u2029");
+	format!(
+		r#"<!doctype html>
+<html lang="en"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">
+<meta http-equiv="Content-Security-Policy" content="{CAPTCHA_CSP}">
+<title>Discord verification</title>
+<style>
+:root{{color-scheme:dark}}*{{box-sizing:border-box}}body{{margin:0;background:#1e1f22;color:#f2f3f5;font:15px system-ui,sans-serif}}main{{min-height:100vh;display:flex;flex-direction:column;align-items:center;padding:32px 12px;gap:18px}}h1{{font-size:20px;margin:0}}#status{{margin:0;text-align:center;line-height:1.5;max-width:440px}}#captcha{{min-height:78px}}button{{border:0;border-radius:8px;background:#5865f2;color:white;padding:10px 18px;font:inherit;cursor:pointer}}button:focus-visible{{outline:3px solid #8ea1ff;outline-offset:3px}}.note{{color:#b5bac1;font-size:13px;max-width:440px;text-align:center;line-height:1.5;margin:0}}
+</style></head><body><main>
+<h1>Discord verification</h1>
+<p id="status" role="status" aria-live="polite">Loading secure verification…</p>
+<div id="captcha"></div>
+<button id="verify" hidden>Start verification</button>
+<p class="note">Discord asked for this check during QR sign-in. Solve it here and sign-in continues on the server. If the widget refuses to load, hCaptcha may be rejecting this non-Discord page origin; close this tab and retry sign-in later.</p>
+</main>
+<script>
+(() => {{
+  "use strict";
+  const config = {config};
+  let widget = null;
+  let sending = false;
+  const status = document.getElementById("status");
+  const button = document.getElementById("verify");
+  function reset(message) {{
+    sending = false;
+    status.textContent = message;
+    try {{ if (widget !== null) window.hcaptcha.reset(widget); }} catch (_) {{}}
+    if (config.invisible) button.hidden = false;
+  }}
+  function submit(value) {{
+    if (typeof value !== "string" || value.length < 1 || value.length > 8192 || !/^[\x21-\x7e]+$/.test(value)) {{
+      reset("Verification returned an invalid result. Please try again.");
+      return;
+    }}
+    if (sending) return;
+    sending = true;
+    button.hidden = true;
+    status.textContent = "Verified. Sending the result back to the server…";
+    fetch(location.pathname, {{
+      method: "POST",
+      headers: {{"Content-Type": "application/json"}},
+      body: JSON.stringify({{solution: value}})
+    }}).then(response => {{
+      if (response.ok) {{
+        status.textContent = "Done. Sign-in is continuing on the server; you can close this tab.";
+      }} else {{
+        reset("The server did not accept that result. Please try again.");
+      }}
+    }}).catch(() => reset("Could not reach the server. Check the SSH tunnel and try again."));
+  }}
+  window.sereinCaptchaLoaded = () => {{
+    try {{
+      widget = window.hcaptcha.render("captcha", {{
+        sitekey: config.sitekey,
+        theme: "dark",
+        size: config.invisible ? "invisible" : (window.innerWidth < 330 ? "compact" : "normal"),
+        callback: submit,
+        "expired-callback": () => reset("Verification expired. Please complete it again."),
+        "chalexpired-callback": () => reset("Verification expired. Please complete it again."),
+        "error-callback": () => reset("Verification hit an error. Please try again.")
+      }});
+      if (config.rqdata) window.hcaptcha.setData(widget, {{rqdata: config.rqdata}});
+      status.textContent = config.invisible
+        ? "Press the button to start verification."
+        : "Complete the check below to finish signing in.";
+      if (config.invisible) {{
+        button.hidden = false;
+        button.addEventListener("click", () => {{
+          try {{
+            if (config.rqdata) window.hcaptcha.setData(widget, {{rqdata: config.rqdata}});
+            window.hcaptcha.execute(widget);
+          }} catch (_) {{ reset("Verification could not start. Please try again."); }}
+        }});
+      }}
+    }} catch (_) {{
+      status.textContent = "Verification could not load. hCaptcha may be rejecting this page origin; close this tab and retry sign-in later.";
+    }}
+  }};
+  const script = document.createElement("script");
+  script.src = "https://js.hcaptcha.com/1/api.js?onload=sereinCaptchaLoaded&render=explicit&recaptchacompat=off";
+  script.async = true;
+  script.onerror = () => {{
+    status.textContent = "Verification could not load. Check your connection, or close this tab and retry sign-in later.";
+  }};
+  document.head.appendChild(script);
+}})();
+</script></body></html>
+"#
+	)
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum CaptchaRoute {
+	Page,
+	Solution,
+	NotFound,
+}
+
+/// Only the exact capability path serves anything; every other path or method is
+/// a plain 404 that reveals nothing about the real path.
+fn captcha_route(method: &str, path: &str, capability: &str) -> CaptchaRoute {
+	let path = path.split('?').next().unwrap_or(path);
+	if path.len() != capability.len() + 2
+		|| !path.starts_with('/')
+		|| !path.ends_with('/')
+		|| &path[1..path.len() - 1] != capability
+	{
+		return CaptchaRoute::NotFound;
+	}
+	match method {
+		"GET" => CaptchaRoute::Page,
+		"POST" => CaptchaRoute::Solution,
+		_ => CaptchaRoute::NotFound,
+	}
+}
+
+/// Parses `{"solution": "..."}` from a bounded body. Anything else — malformed
+/// JSON, a missing/non-string field, or a value `Solution::new` rejects — is
+/// invalid and the server keeps waiting.
+fn parse_solution_body(body: &[u8]) -> Option<Solution> {
+	if body.is_empty() || body.len() > CAPTCHA_HTTP_LIMIT {
+		return None;
+	}
+	let value: serde_json::Value = serde_json::from_slice(body).ok()?;
+	let solution = value.get("solution")?.as_str()?;
+	Solution::new(solution.to_owned())
+}
+
+/// Parses an HTTP request head (request line + headers, without the final blank
+/// line) into method, path and declared body length. Chunked bodies and other
+/// shapes this one-shot server never needs are rejected.
+fn parse_request_head(head: &[u8]) -> Option<(String, String, Option<usize>)> {
+	let head = std::str::from_utf8(head).ok()?;
+	let mut lines = head.split("\r\n");
+	let mut request_line = lines.next()?.split(' ');
+	let method = request_line.next()?;
+	let path = request_line.next()?;
+	let version = request_line.next()?;
+	if request_line.next().is_some()
+		|| method.is_empty()
+		|| !method.bytes().all(|byte| byte.is_ascii_uppercase())
+		|| !path.starts_with('/')
+		|| path.bytes().any(|byte| byte <= b' ')
+		|| !matches!(version, "HTTP/1.1" | "HTTP/1.0")
+	{
+		return None;
+	}
+	let mut content_length = None;
+	for line in lines {
+		let (name, value) = line.split_once(':')?;
+		let name = name.trim().to_ascii_lowercase();
+		let value = value.trim();
+		match name.as_str() {
+			"content-length" => {
+				if content_length.is_some() {
+					return None;
+				}
+				content_length = Some(value.parse::<usize>().ok()?);
+			}
+			"transfer-encoding" => return None,
+			_ => {}
+		}
+	}
+	Some((method.to_owned(), path.to_owned(), content_length))
+}
+
+fn http_response(status: &str, content_type: &str, body: &[u8]) -> Vec<u8> {
+	let mut response = format!(
+		"HTTP/1.1 {status}\r\nContent-Type: {content_type}\r\nContent-Length: {}\r\n\
+		 Connection: close\r\nCache-Control: no-store\r\n\
+		 X-Content-Type-Options: nosniff\r\nReferrer-Policy: no-referrer\r\n\
+		 Content-Security-Policy: {CAPTCHA_CSP}\r\n\r\n",
+		body.len()
+	)
+	.into_bytes();
+	response.extend_from_slice(body);
+	response
+}
+
+/// Serves one connection. Returns the solved solution only for a valid POST on
+/// the capability path; every other outcome answers (or just closes) and the
+/// caller keeps waiting. Nothing about the request is logged: the path carries
+/// the capability and the body carries the solution.
+async fn handle_captcha_connection(
+	mut stream: tokio::net::TcpStream,
+	capability: &str,
+	page: &str,
+) -> Option<Solution> {
+	use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
+	let read_timeout = std::time::Duration::from_secs(10);
+	let mut buffer = Vec::new();
+	let mut chunk = [0u8; 4096];
+	// Read until the header block ends, bounded.
+	let head_end = loop {
+		if let Some(position) = buffer.windows(4).position(|window| window == b"\r\n\r\n") {
+			break position + 4;
+		}
+		if buffer.len() > CAPTCHA_HTTP_LIMIT {
+			let _ = stream
+				.write_all(&http_response(
+					"413 Payload Too Large",
+					"text/plain",
+					b"too large\n",
+				))
+				.await;
+			return None;
+		}
+		match tokio::time::timeout(read_timeout, stream.read(&mut chunk)).await {
+			Ok(Ok(0)) | Ok(Err(_)) | Err(_) => return None,
+			Ok(Ok(read)) => buffer.extend_from_slice(&chunk[..read]),
+		}
+	};
+	if head_end > CAPTCHA_HTTP_LIMIT {
+		let _ = stream
+			.write_all(&http_response(
+				"413 Payload Too Large",
+				"text/plain",
+				b"too large\n",
+			))
+			.await;
+		return None;
+	}
+	let Some((method, path, content_length)) = parse_request_head(&buffer[..head_end - 4]) else {
+		let _ = stream
+			.write_all(&http_response(
+				"400 Bad Request",
+				"text/plain",
+				b"bad request\n",
+			))
+			.await;
+		return None;
+	};
+	match captcha_route(&method, &path, capability) {
+		CaptchaRoute::NotFound => {
+			let _ = stream
+				.write_all(&http_response(
+					"404 Not Found",
+					"text/plain",
+					b"not found\n",
+				))
+				.await;
+			None
+		}
+		CaptchaRoute::Page => {
+			let _ = stream
+				.write_all(&http_response(
+					"200 OK",
+					"text/html; charset=utf-8",
+					page.as_bytes(),
+				))
+				.await;
+			None
+		}
+		CaptchaRoute::Solution => {
+			let Some(content_length) = content_length else {
+				let _ = stream
+					.write_all(&http_response(
+						"400 Bad Request",
+						"text/plain",
+						b"bad request\n",
+					))
+					.await;
+				return None;
+			};
+			if content_length > CAPTCHA_HTTP_LIMIT {
+				let _ = stream
+					.write_all(&http_response(
+						"413 Payload Too Large",
+						"text/plain",
+						b"too large\n",
+					))
+					.await;
+				return None;
+			}
+			while buffer.len() < head_end + content_length {
+				match tokio::time::timeout(read_timeout, stream.read(&mut chunk)).await {
+					Ok(Ok(0)) | Ok(Err(_)) | Err(_) => return None,
+					Ok(Ok(read)) => buffer.extend_from_slice(&chunk[..read]),
+				}
+			}
+			let body = &buffer[head_end..head_end + content_length];
+			match parse_solution_body(body) {
+				Some(solution) => {
+					let _ = stream
+						.write_all(&http_response("200 OK", "text/plain", b"ok\n"))
+						.await;
+					Some(solution)
+				}
+				None => {
+					let _ = stream
+						.write_all(&http_response(
+							"400 Bad Request",
+							"text/plain",
+							b"invalid solution\n",
+						))
+						.await;
+					None
+				}
+			}
+		}
+	}
+}
+
+/// Shows Discord's captcha challenge to the owner on a one-shot localhost page
+/// and waits for them to solve it. The server binds 127.0.0.1 only, under a
+/// random 32-byte capability path printed once to stderr; reaching it from
+/// another machine takes an SSH tunnel, never a public port. Gives up after
+/// the challenge lifetime (5 minutes) or on Ctrl+C.
+async fn solve_captcha(challenge: Challenge, port: u16) -> Result<Solved, String> {
+	let mut random = [0u8; 32];
+	getrandom::fill(&mut random)
+		.map_err(|_| "could not generate the captcha page address".to_owned())?;
+	let capability: String = random.iter().map(|byte| format!("{byte:02x}")).collect();
+	let listener = tokio::net::TcpListener::bind(("127.0.0.1", port))
+		.await
+		.map_err(|error| {
+			format!(
+				"could not open the captcha page on 127.0.0.1:{port} ({error}); \
+				 set CAPTCHA_PORT to a free port and retry"
+			)
+		})?;
+	let port = listener
+		.local_addr()
+		.map_err(|_| "could not read the captcha page address".to_owned())?
+		.port();
+	let page = captcha_page(
+		challenge.sitekey(),
+		challenge.rqdata(),
+		challenge.invisible(),
+	);
+	eprintln!("serein-headless: Discord asked for a captcha to finish QR sign-in.");
+	eprintln!(
+		"serein-headless: open http://127.0.0.1:{port}/{capability}/ in a browser and solve it there."
+	);
+	eprintln!(
+		"serein-headless: on a VPS, tunnel first from your own machine: \
+		 ssh -L {port}:127.0.0.1:{port} user@your-vps  (then open the same URL locally)"
+	);
+	eprintln!(
+		"serein-headless: keep that URL private and do not expose the port publicly; \
+		 the page listens on localhost only and stops after one solution or 5 minutes."
+	);
+	eprintln!(
+		"serein-headless: note hCaptcha domain restrictions may reject this non-Discord \
+		 page origin; if the widget will not load, retry sign-in later or set DISCORD_USER_TOKEN."
+	);
+	eprintln!("serein-headless: waiting for the captcha to be solved (Ctrl+C cancels)...");
+	let deadline = tokio::time::Instant::now() + client_core::captcha::LIFETIME;
+	loop {
+		let accepted = tokio::select! {
+			() = tokio::time::sleep_until(deadline) => {
+				return Err(
+					"captcha was not solved within 5 minutes; run QR sign-in again when ready"
+						.to_owned(),
+				);
+			}
+			_ = tokio::signal::ctrl_c() => {
+				return Err("captcha solving interrupted".to_owned());
+			}
+			accepted = listener.accept() => accepted,
+		};
+		let stream = match accepted {
+			Ok((stream, _peer)) => stream,
+			Err(_) => {
+				// Transient accept failure; brief pause so it cannot spin, the
+				// deadline above still bounds the wait.
+				tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+				continue;
+			}
+		};
+		let handled = tokio::select! {
+			() = tokio::time::sleep_until(deadline) => {
+				return Err(
+					"captcha was not solved within 5 minutes; run QR sign-in again when ready"
+						.to_owned(),
+				);
+			}
+			_ = tokio::signal::ctrl_c() => {
+				return Err("captcha solving interrupted".to_owned());
+			}
+			solution = handle_captcha_connection(stream, &capability, &page) => solution,
+		};
+		if let Some(solution) = handled {
+			eprintln!("serein-headless: captcha solved; finishing sign-in");
+			return Ok(Solved::new(challenge, solution));
+		}
+	}
+}
+
+/// One bounded QR sign-in: expired codes renew a few times. A captcha challenge is
+/// shown to the owner on a one-shot localhost page to solve themselves, then the
+/// exchange is retried once with their solution; a second challenge is reported,
+/// never looped on or bypassed.
+async fn qr_login(captcha_port: u16) -> Result<SessionSecret, String> {
 	const MAX_CODES: u32 = 5;
 	for attempt in 1..=MAX_CODES {
 		let auth = tokio::task::spawn_blocking(RemoteAuth::new)
@@ -316,15 +764,25 @@ async fn qr_login() -> Result<SessionSecret, String> {
 		};
 		eprintln!("serein-headless: approved; finishing sign-in");
 		let api = LoginApi::new().map_err(|_| "could not start QR sign-in exchange".to_owned())?;
-		return match api.remote_auth(&ticket, None).await {
-			Ok(Exchange::Encrypted(encrypted)) => auth.open_token(&encrypted).ok_or_else(|| {
+		let open = |encrypted: &str| {
+			auth.open_token(encrypted).ok_or_else(|| {
 				"Discord approved QR sign-in but its answer could not be opened".to_owned()
-			}),
-			Ok(Exchange::Captcha(_)) => Err(
-				"Discord asked for a captcha, which cannot be solved headless; \
-				 retry later or set DISCORD_USER_TOKEN"
-					.to_owned(),
-			),
+			})
+		};
+		return match api.remote_auth(&ticket, None).await {
+			Ok(Exchange::Encrypted(encrypted)) => open(&encrypted),
+			Ok(Exchange::Captcha(challenge)) => {
+				let solved = solve_captcha(challenge, captcha_port).await?;
+				match api.remote_auth(&ticket, Some(&solved)).await {
+					Ok(Exchange::Encrypted(encrypted)) => open(&encrypted),
+					Ok(Exchange::Captcha(_)) => {
+						Err("Discord asked for another captcha after the solved one; \
+						 wait a moment and run QR sign-in again, or set DISCORD_USER_TOKEN"
+							.to_owned())
+					}
+					Err(error) => Err(format!("QR sign-in exchange failed: {error}")),
+				}
+			}
 			Err(error) => Err(format!("QR sign-in exchange failed: {error}")),
 		};
 	}
@@ -347,6 +805,7 @@ async fn load_config(force_qr: bool) -> Result<(Config, SessionSecret), String> 
 		guild_id: parse_id("TARGET_GUILD_ID", DEFAULT_GUILD_ID)?,
 		channel_id: parse_id("TARGET_CHANNEL_ID", DEFAULT_CHANNEL_ID)?,
 		telegram,
+		captcha_port: captcha_port_from_env()?,
 	};
 	let env_token = match env::var("DISCORD_USER_TOKEN") {
 		Err(env::VarError::NotPresent) => None,
@@ -369,7 +828,7 @@ async fn load_config(force_qr: bool) -> Result<(Config, SessionSecret), String> 
 		}
 		AuthSource::Qr => {
 			let secret = tokio::select! {
-				result = qr_login() => result?,
+				result = qr_login(config.captcha_port) => result?,
 				() = shutdown_signal() => return Err("QR sign-in interrupted".to_owned()),
 			};
 			match save_session(&path, &secret) {
@@ -922,6 +1381,194 @@ mod tests {
 		// Top quiet rows are blank; some row carries dark modules.
 		assert!(lines[0].trim().is_empty() && lines[1].trim().is_empty());
 		assert!(lines.iter().any(|line| line.contains('\u{2588}')));
+	}
+
+	#[test]
+	fn captcha_port_parses_strictly() {
+		assert_eq!(parse_captcha_port(None), Ok(0));
+		assert_eq!(parse_captcha_port(Some("")), Ok(0));
+		assert_eq!(parse_captcha_port(Some(" 0 ")), Ok(0));
+		assert_eq!(parse_captcha_port(Some("18080")), Ok(18080));
+		assert_eq!(parse_captcha_port(Some("65535")), Ok(65535));
+		assert!(parse_captcha_port(Some("65536")).is_err());
+		assert!(parse_captcha_port(Some("-1")).is_err());
+		assert!(parse_captcha_port(Some("http")).is_err());
+		assert!(parse_captcha_port(Some("80.0")).is_err());
+	}
+
+	#[test]
+	fn captcha_page_escapes_challenge_material_and_carries_csp() {
+		let page = captcha_page(
+			"site-key</script><script>alert(1)</script>",
+			Some("rq</script>data\"&<>"),
+			true,
+		);
+		// Only the page's own closing script tag may appear literally.
+		assert_eq!(page.matches("</script>").count(), 1);
+		assert!(!page.contains("alert(1)</script>"));
+		assert!(page.contains("\\u003c/script\\u003e"));
+		assert!(page.contains("Content-Security-Policy"));
+		assert!(page.contains("default-src 'none'"));
+		assert!(page.contains("connect-src 'self' https://hcaptcha.com"));
+		assert!(page.contains("https://js.hcaptcha.com/1/api.js?onload=sereinCaptchaLoaded"));
+		assert!(page.contains("\"invisible\":true"));
+		// No external assets beyond hCaptcha.
+		assert!(!page.contains("src=\"http") && !page.contains("href=\"http"));
+	}
+
+	#[test]
+	fn captcha_routing_only_serves_the_capability_path() {
+		let capability = "ab".repeat(32);
+		let path = format!("/{capability}/");
+		assert_eq!(captcha_route("GET", &path, &capability), CaptchaRoute::Page);
+		assert_eq!(
+			captcha_route("POST", &path, &capability),
+			CaptchaRoute::Solution
+		);
+		assert_eq!(
+			captcha_route("GET", &format!("{path}?x=1"), &capability),
+			CaptchaRoute::Page
+		);
+		for (method, wrong) in [
+			("GET", "/".to_owned()),
+			("GET", format!("/{capability}")),
+			("GET", format!("/{}/", "cd".repeat(32))),
+			("GET", format!("{path}extra")),
+			("POST", "/favicon.ico".to_owned()),
+			("DELETE", path.clone()),
+			("PUT", path.clone()),
+		] {
+			assert_eq!(
+				captcha_route(method, &wrong, &capability),
+				CaptchaRoute::NotFound,
+				"{method} {wrong}"
+			);
+		}
+	}
+
+	#[test]
+	fn solution_body_parsing_is_bounded_and_validated() {
+		assert!(parse_solution_body(br#"{"solution":"P1_abc-XYZ.123"}"#).is_some());
+		for body in [
+			&b""[..],
+			b"not json",
+			b"{}",
+			br#"{"solution":42}"#,
+			br#"{"solution":""}"#,
+			br#"{"solution":"has space and\ttab"}"#,
+			br#"{"other":"P1_abc"}"#,
+		] {
+			assert!(parse_solution_body(body).is_none(), "{body:?}");
+		}
+		let oversized = format!("{{\"solution\":\"{}\"}}", "a".repeat(CAPTCHA_HTTP_LIMIT));
+		assert!(parse_solution_body(oversized.as_bytes()).is_none());
+	}
+
+	#[test]
+	fn request_head_parsing_rejects_unsupported_shapes() {
+		let (method, path, length) = parse_request_head(
+			b"POST /abc/ HTTP/1.1\r\nHost: 127.0.0.1\r\nContent-Length: 21\r\nContent-Type: application/json",
+		)
+		.expect("well-formed head");
+		assert_eq!(
+			(method.as_str(), path.as_str(), length),
+			("POST", "/abc/", Some(21))
+		);
+		assert!(parse_request_head(b"GET / HTTP/1.1\r\nHost: x").is_some());
+		for head in [
+			&b"GET / HTTP/2.0"[..],
+			b"get / HTTP/1.1",
+			b"GET http://example.com/ HTTP/1.1",
+			b"POST / HTTP/1.1\r\nTransfer-Encoding: chunked",
+			b"POST / HTTP/1.1\r\nContent-Length: nope",
+			b"POST / HTTP/1.1\r\nContent-Length: 1\r\nContent-Length: 2",
+			b"POST / HTTP/1.1\r\nbroken-header",
+		] {
+			assert!(parse_request_head(head).is_none(), "{head:?}");
+		}
+	}
+
+	#[tokio::test]
+	async fn captcha_server_serves_page_and_accepts_one_valid_solution() {
+		use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
+		async fn exchange(address: std::net::SocketAddr, request: &str) -> String {
+			let mut stream = tokio::net::TcpStream::connect(address)
+				.await
+				.expect("connect");
+			stream
+				.write_all(request.as_bytes())
+				.await
+				.expect("write request");
+			let mut response = String::new();
+			stream
+				.read_to_string(&mut response)
+				.await
+				.expect("read response");
+			response
+		}
+		let capability = "ab".repeat(32);
+		let page = captcha_page("site-key", None, false);
+		let listener = tokio::net::TcpListener::bind(("127.0.0.1", 0))
+			.await
+			.expect("bind loopback");
+		let address = listener.local_addr().expect("address");
+		let serve_once = |listener: tokio::net::TcpListener, capability: String, page: String| {
+			tokio::spawn(async move {
+				let (stream, _) = listener.accept().await.expect("accept");
+				let solution = handle_captcha_connection(stream, &capability, &page).await;
+				(listener, solution)
+			})
+		};
+
+		// Wrong path: 404, no solution, server would keep waiting.
+		let task = serve_once(listener, capability.clone(), page.clone());
+		let response = exchange(address, "GET / HTTP/1.1\r\nHost: 127.0.0.1\r\n\r\n").await;
+		assert!(response.starts_with("HTTP/1.1 404"), "{response}");
+		let (listener, solution) = task.await.expect("server task");
+		assert!(solution.is_none());
+
+		// Capability path: the page, with CSP header.
+		let task = serve_once(listener, capability.clone(), page.clone());
+		let response = exchange(
+			address,
+			&format!("GET /{capability}/ HTTP/1.1\r\nHost: 127.0.0.1\r\n\r\n"),
+		)
+		.await;
+		assert!(response.starts_with("HTTP/1.1 200"), "{response}");
+		assert!(response.contains("Content-Security-Policy: default-src 'none'"));
+		assert!(response.contains("site-key"));
+		let (listener, solution) = task.await.expect("server task");
+		assert!(solution.is_none());
+
+		// Invalid solution: 400 and still waiting.
+		let task = serve_once(listener, capability.clone(), page.clone());
+		let body = r#"{"solution":""}"#;
+		let response = exchange(
+			address,
+			&format!(
+				"POST /{capability}/ HTTP/1.1\r\nHost: 127.0.0.1\r\nContent-Length: {}\r\n\r\n{body}",
+				body.len()
+			),
+		)
+		.await;
+		assert!(response.starts_with("HTTP/1.1 400"), "{response}");
+		let (listener, solution) = task.await.expect("server task");
+		assert!(solution.is_none());
+
+		// Valid solution: 200 and handed back exactly once.
+		let task = serve_once(listener, capability.clone(), page);
+		let body = r#"{"solution":"P1_synthetic-solution"}"#;
+		let response = exchange(
+			address,
+			&format!(
+				"POST /{capability}/ HTTP/1.1\r\nHost: 127.0.0.1\r\nContent-Length: {}\r\n\r\n{body}",
+				body.len()
+			),
+		)
+		.await;
+		assert!(response.starts_with("HTTP/1.1 200"), "{response}");
+		let (_listener, solution) = task.await.expect("server task");
+		assert!(solution.is_some());
 	}
 
 	#[test]

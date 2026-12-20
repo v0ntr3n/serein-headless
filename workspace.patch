@@ -1,8 +1,8 @@
 diff --git a/Cargo.lock b/Cargo.lock
-index 1c97e791..98fee763 100644
+index 1c97e791..c72b4217 100644
 --- a/Cargo.lock
 +++ b/Cargo.lock
-@@ -6406,6 +6406,21 @@ dependencies = [
+@@ -6406,6 +6406,22 @@ dependencies = [
   "serde_json",
  ]
  
@@ -13,6 +13,7 @@ index 1c97e791..98fee763 100644
 + "client-core",
 + "discord-api",
 + "discord-gateway",
++ "getrandom 0.4.3",
 + "model",
 + "qrcodegen",
 + "serde",

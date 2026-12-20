@@ -41,8 +41,41 @@ directory (or `SESSION_FILE` if set).
 Authentication precedence: `DISCORD_USER_TOKEN` if set, else the saved session
 file, else QR sign-in. `--login-qr` (or `LOGIN_QR=1`) forces a fresh QR
 sign-in and overwrites the saved session; `--logout` deletes it. Expired codes
-renew automatically a few times. If Discord asks for a captcha, headless login
-cannot solve it — retry later or use the env token.
+renew automatically a few times.
+
+### If Discord asks for a captcha
+
+Sometimes Discord answers the QR exchange with an hCaptcha challenge. The
+program then prints a one-time localhost URL on stderr and waits up to
+5 minutes for you to solve it in a browser:
+
+```
+serein-headless: Discord asked for a captcha to finish QR sign-in.
+serein-headless: open http://127.0.0.1:<port>/<random>/ in a browser and solve it there.
+```
+
+- **On the same machine** (e.g. Windows/desktop): just open that URL.
+- **On a VPS**: the page listens on `127.0.0.1` only, so tunnel to it from your
+  own machine first, then open the same URL locally:
+
+  ```sh
+  ssh -L <port>:127.0.0.1:<port> user@your-vps
+  # keep that SSH session open, open http://127.0.0.1:<port>/<random>/ locally,
+  # solve the captcha; sign-in then continues on the VPS by itself
+  ```
+
+  `<port>` is printed in the message (an ephemeral free port by default; set
+  `CAPTCHA_PORT=<port>` in the env file to pin a known one, e.g. for a
+  pre-made tunnel). Keep the URL private — the random path is the only key —
+  and **do not expose the port publicly** (no firewall rule, no reverse
+  proxy): anyone who can reach it could solve the challenge for your sign-in.
+  The server stops after one accepted solution, after 5 minutes, or on Ctrl+C.
+  A second captcha right after a solved one is reported, not looped on.
+
+- **Caveat**: hCaptcha domain restrictions may reject the widget because the
+  page origin is not discord.com. If the widget will not load or keeps
+  erroring, there is nothing to fix locally — close the tab, wait, and retry
+  QR sign-in later, or fall back to `DISCORD_USER_TOKEN`.
 
 The session file (`/var/lib/serein-headless/session` under systemd,
 `SESSION_FILE` to override) contains the account token: **whoever can read it
