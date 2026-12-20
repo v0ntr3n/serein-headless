@@ -6,7 +6,7 @@ on:
   workflow_dispatch:
     inputs:
       tag:
-        description: "Release tag to create (e.g. v0.1.0)"
+        description: "Release tag to create (e.g. v0.1.1)"
         required: true
         type: string
 
@@ -18,8 +18,8 @@ env:
   CARGO_TERM_COLOR: always
 
 jobs:
-  release:
-    name: Build and publish release (x86_64 Linux)
+  build-linux:
+    name: Build release (x86_64 Linux)
     runs-on: ubuntu-24.04
     steps:
       - name: Check out serein-headless
@@ -85,7 +85,7 @@ jobs:
           echo "exit code: $code"
           test "$code" -eq 2
 
-      - name: Package release assets
+      - name: Package Linux assets
         run: |
           mkdir -p dist/serein-headless-deploy
           cp serein/target/release/serein-headless dist/serein-headless-deploy/
@@ -94,8 +94,114 @@ jobs:
              dist/serein-headless-deploy/
           tar -czf dist/serein-headless-deploy.tar.gz -C dist serein-headless-deploy
           cp serein/target/release/serein-headless dist/serein-headless-x86_64-linux
-          (cd dist && sha256sum serein-headless-x86_64-linux serein-headless-deploy.tar.gz > SHA256SUMS.txt)
           ls -lh dist/
+
+      - name: Upload Linux assets
+        uses: actions/upload-artifact@v4
+        with:
+          name: release-linux
+          path: |
+            dist/serein-headless-x86_64-linux
+            dist/serein-headless-deploy.tar.gz
+          if-no-files-found: error
+
+  build-windows:
+    name: Build release (x86_64 Windows)
+    runs-on: windows-latest
+    steps:
+      - name: Check out serein-headless
+        uses: actions/checkout@v4
+        with:
+          path: headless
+
+      - name: Check out Serein (pinned)
+        uses: actions/checkout@v4
+        with:
+          repository: ViceVerse-cz/Serein
+          ref: ${{ env.SEREIN_REF }}
+          path: serein
+
+      - name: Install pinned Rust toolchain
+        uses: dtolnay/rust-toolchain@master
+        with:
+          toolchain: 1.100.1
+          components: rustfmt, clippy
+
+      - name: Cache cargo registry and build
+        uses: actions/cache@v4
+        with:
+          path: |
+            ~/.cargo/registry
+            ~/.cargo/git
+            serein/target
+          key: ${{ runner.os }}-cargo-${{ env.SEREIN_REF }}-${{ hashFiles('serein/Cargo.lock', 'headless/apps/headless/Cargo.toml') }}
+          restore-keys: |
+            ${{ runner.os }}-cargo-${{ env.SEREIN_REF }}-
+            ${{ runner.os }}-cargo-
+
+      - name: Wire apps/headless into the Serein workspace
+        shell: pwsh
+        run: |
+          Copy-Item -Recurse headless/apps/headless serein/apps/headless
+          Set-Location serein
+          git apply --ignore-whitespace ../headless/workspace.patch
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+
+      - name: Format check
+        working-directory: serein
+        run: cargo fmt --check -p serein-headless
+
+      - name: Clippy
+        working-directory: serein
+        run: cargo clippy -p serein-headless -- -D warnings
+
+      - name: Build release binary
+        working-directory: serein
+        run: cargo build --release -p serein-headless
+
+      - name: Smoke test (missing token exits 2)
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Continue'
+          Remove-Item Env:DISCORD_USER_TOKEN -ErrorAction SilentlyContinue
+          & serein/target/release/serein-headless.exe
+          $code = $LASTEXITCODE
+          Write-Host "exit code: $code"
+          if ($code -ne 2) { exit 1 }
+
+      - name: Package Windows asset
+        shell: pwsh
+        run: |
+          New-Item -ItemType Directory -Force dist | Out-Null
+          Copy-Item serein/target/release/serein-headless.exe dist/serein-headless-x86_64-windows.exe
+          Get-ChildItem dist
+
+      - name: Upload Windows asset
+        uses: actions/upload-artifact@v4
+        with:
+          name: release-windows
+          path: dist/serein-headless-x86_64-windows.exe
+          if-no-files-found: error
+
+  publish:
+    name: Publish GitHub release
+    needs: [build-linux, build-windows]
+    runs-on: ubuntu-24.04
+    steps:
+      - name: Download build assets
+        uses: actions/download-artifact@v4
+        with:
+          path: dist
+          merge-multiple: true
+
+      - name: Checksum assets
+        run: |
+          cd dist
+          sha256sum serein-headless-x86_64-linux \
+                    serein-headless-x86_64-windows.exe \
+                    serein-headless-deploy.tar.gz > SHA256SUMS.txt
+          ls -lh
+          cat SHA256SUMS.txt
 
       - name: Publish GitHub release
         env:
@@ -105,7 +211,8 @@ jobs:
           gh release create "$TAG" \
             --repo "$GITHUB_REPOSITORY" \
             --title "serein-headless $TAG" \
-            --notes "Headless Discord channel listener built on Serein (pinned ${SEREIN_REF}). Assets: x86_64 Linux binary, deploy bundle (binary + systemd unit + install script), SHA256SUMS.txt. No token included; set DISCORD_USER_TOKEN in the env file on your VPS." \
+            --notes "Headless Discord channel listener built on Serein (pinned ${SEREIN_REF}). Assets: x86_64 Linux binary, x86_64 Windows binary (.exe, unsigned), deploy bundle (Linux binary + systemd unit + install script), SHA256SUMS.txt. No token included; set DISCORD_USER_TOKEN in the env file / environment on your machine." \
             dist/serein-headless-x86_64-linux \
+            dist/serein-headless-x86_64-windows.exe \
             dist/serein-headless-deploy.tar.gz \
             dist/SHA256SUMS.txt

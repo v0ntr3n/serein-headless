@@ -16,7 +16,7 @@ env:
   CARGO_TERM_COLOR: always
 
 jobs:
-  build:
+  build-linux:
     name: fmt, clippy, release build (x86_64 Linux)
     runs-on: ubuntu-24.04
     steps:
@@ -105,4 +105,75 @@ jobs:
         with:
           name: serein-headless-deploy
           path: dist/serein-headless-deploy.tar.gz
+          if-no-files-found: error
+
+  build-windows:
+    name: fmt, clippy, release build (x86_64 Windows)
+    runs-on: windows-latest
+    steps:
+      - name: Check out serein-headless
+        uses: actions/checkout@v4
+        with:
+          path: headless
+
+      - name: Check out Serein (pinned)
+        uses: actions/checkout@v4
+        with:
+          repository: ViceVerse-cz/Serein
+          ref: ${{ env.SEREIN_REF }}
+          path: serein
+
+      - name: Install pinned Rust toolchain
+        uses: dtolnay/rust-toolchain@master
+        with:
+          toolchain: 1.100.1
+          components: rustfmt, clippy
+
+      - name: Cache cargo registry and build
+        uses: actions/cache@v4
+        with:
+          path: |
+            ~/.cargo/registry
+            ~/.cargo/git
+            serein/target
+          key: ${{ runner.os }}-cargo-${{ env.SEREIN_REF }}-${{ hashFiles('serein/Cargo.lock', 'headless/apps/headless/Cargo.toml') }}
+          restore-keys: |
+            ${{ runner.os }}-cargo-${{ env.SEREIN_REF }}-
+            ${{ runner.os }}-cargo-
+
+      - name: Wire apps/headless into the Serein workspace
+        shell: pwsh
+        run: |
+          Copy-Item -Recurse headless/apps/headless serein/apps/headless
+          Set-Location serein
+          git apply --ignore-whitespace ../headless/workspace.patch
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+
+      - name: Format check
+        working-directory: serein
+        run: cargo fmt --check -p serein-headless
+
+      - name: Clippy
+        working-directory: serein
+        run: cargo clippy -p serein-headless -- -D warnings
+
+      - name: Build release binary
+        working-directory: serein
+        run: cargo build --release -p serein-headless
+
+      - name: Smoke test (missing token exits 2)
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Continue'
+          Remove-Item Env:DISCORD_USER_TOKEN -ErrorAction SilentlyContinue
+          & serein/target/release/serein-headless.exe
+          $code = $LASTEXITCODE
+          Write-Host "exit code: $code"
+          if ($code -ne 2) { exit 1 }
+
+      - name: Upload binary artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: serein-headless-x86_64-windows
+          path: serein/target/release/serein-headless.exe
           if-no-files-found: error
