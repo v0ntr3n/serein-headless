@@ -1,0 +1,108 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+env:
+  # Serein commit this crate was built and verified against.
+  # Bump deliberately; apps/headless depends on its internal crates.
+  SEREIN_REF: 2d0fbfc0e2e2a0300e81b8697f570ed8b79ce682
+  CARGO_TERM_COLOR: always
+
+jobs:
+  build:
+    name: fmt, clippy, release build (x86_64 Linux)
+    runs-on: ubuntu-24.04
+    steps:
+      - name: Check out serein-headless
+        uses: actions/checkout@v4
+        with:
+          path: headless
+
+      - name: Check out Serein (pinned)
+        uses: actions/checkout@v4
+        with:
+          repository: ViceVerse-cz/Serein
+          ref: ${{ env.SEREIN_REF }}
+          path: serein
+
+      - name: Install build dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y cmake libclang-dev pkg-config perl
+
+      - name: Install pinned Rust toolchain
+        working-directory: serein
+        run: |
+          rustup show
+          rustc --version
+          cargo --version
+
+      - name: Cache cargo registry and build
+        uses: actions/cache@v4
+        with:
+          path: |
+            ~/.cargo/registry
+            ~/.cargo/git
+            serein/target
+          key: ${{ runner.os }}-cargo-${{ env.SEREIN_REF }}-${{ hashFiles('serein/Cargo.lock', 'headless/apps/headless/Cargo.toml') }}
+          restore-keys: |
+            ${{ runner.os }}-cargo-${{ env.SEREIN_REF }}-
+            ${{ runner.os }}-cargo-
+
+      - name: Wire apps/headless into the Serein workspace
+        run: |
+          cp -r headless/apps/headless serein/apps/headless
+          cd serein
+          git apply ../headless/workspace.patch
+
+      - name: Format check
+        working-directory: serein
+        run: cargo fmt --check -p serein-headless
+
+      - name: Clippy
+        working-directory: serein
+        run: cargo clippy -p serein-headless -- -D warnings
+
+      - name: Build release binary
+        working-directory: serein
+        run: cargo build --release -p serein-headless
+
+      - name: Smoke test (missing token exits 2)
+        run: |
+          set +e
+          env -u DISCORD_USER_TOKEN serein/target/release/serein-headless
+          code=$?
+          set -e
+          echo "exit code: $code"
+          test "$code" -eq 2
+
+      - name: Package deploy bundle
+        run: |
+          mkdir -p dist/serein-headless-deploy
+          cp serein/target/release/serein-headless dist/serein-headless-deploy/
+          cp headless/install.sh headless/serein-headless.service \
+             headless/serein-headless.env.example headless/README.md \
+             dist/serein-headless-deploy/
+          tar -czf dist/serein-headless-deploy.tar.gz -C dist serein-headless-deploy
+          ls -lh dist/
+
+      - name: Upload binary artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: serein-headless-x86_64-linux
+          path: serein/target/release/serein-headless
+          if-no-files-found: error
+
+      - name: Upload deploy bundle artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: serein-headless-deploy
+          path: dist/serein-headless-deploy.tar.gz
+          if-no-files-found: error
