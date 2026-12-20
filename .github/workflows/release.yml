@@ -94,7 +94,7 @@ jobs:
              dist/serein-headless-deploy/
           tar -czf dist/serein-headless-deploy.tar.gz -C dist serein-headless-deploy
           cp serein/target/release/serein-headless dist/serein-headless-x86_64-linux
-          cd dist && sha256sum serein-headless-x86_64-linux serein-headless-deploy.tar.gz > SHA256SUMS.txt
+          (cd dist && sha256sum serein-headless-x86_64-linux serein-headless-deploy.tar.gz > SHA256SUMS.txt)
           ls -lh dist/
 
       - name: Publish GitHub release
