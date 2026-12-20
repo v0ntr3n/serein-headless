@@ -1,0 +1,3 @@
+/serein-headless
+*.ndjson
+.env

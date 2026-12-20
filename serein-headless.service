@@ -1,0 +1,22 @@
+[Unit]
+Description=Serein headless channel listener
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=simple
+User=serein
+EnvironmentFile=/etc/serein-headless.env
+ExecStart=/usr/local/bin/serein-headless
+StandardOutput=append:/var/log/serein-headless.ndjson
+StandardError=journal
+Restart=on-failure
+RestartSec=10
+NoNewPrivileges=true
+ProtectSystem=strict
+ProtectHome=true
+PrivateTmp=true
+ReadWritePaths=/var/log/serein-headless.ndjson
+
+[Install]
+WantedBy=multi-user.target
