@@ -1,16 +1,3 @@
-//! Headless listener for one Discord channel, built on Serein's existing Gateway session.
-//!
-//! Authentication, in precedence order: `DISCORD_USER_TOKEN` from the environment, a
-//! saved session file, or QR sign-in (`--login-qr` / `LOGIN_QR=1` forces it; the scanned
-//! session is saved so restarts need no scan). Tokens are never logged. Other
-//! configuration is environment-only: the optional `TARGET_GUILD_ID` /
-//! `TARGET_CHANNEL_ID` overrides, and optional Telegram forwarding via
-//! `TELEGRAM_BOT_TOKEN` + `TELEGRAM_CHAT_ID` (both or neither; the bot token is never
-//! logged). Matching messages are written to stdout as one NDJSON record per line;
-//! status, errors and the QR code go to stderr. If Discord answers the QR exchange
-//! with a captcha, it is shown to the owner on a one-shot localhost page (see
-//! `CAPTCHA_PORT`) to solve in a browser; it is never solved automatically.
-
 use client_core::{
 	Event,
 	auth::SessionSecret,
@@ -54,8 +41,6 @@ struct Config {
 	captcha_port: u16,
 }
 
-/// Telegram forwarding is opt-in: both variables set enables it, neither keeps the
-/// NDJSON-only behaviour, and exactly one is a configuration error.
 fn parse_telegram_config(
 	bot_token: Option<String>,
 	chat_id: Option<String>,
@@ -150,8 +135,6 @@ enum AuthSource {
 	Qr,
 }
 
-/// Precedence: a forced QR sign-in wins, then the environment token, then the saved
-/// session, and only then an interactive QR sign-in.
 fn select_auth(force_qr: bool, env_token: bool, session_file: bool) -> AuthSource {
 	if force_qr {
 		AuthSource::Qr
@@ -164,8 +147,6 @@ fn select_auth(force_qr: bool, env_token: bool, session_file: bool) -> AuthSourc
 	}
 }
 
-/// `SESSION_FILE` wins; under systemd the state directory is next; otherwise the
-/// working directory, so a manual first run saves beside wherever it was started.
 fn session_path_from(session_file: Option<&str>, state_directory: Option<&str>) -> PathBuf {
 	if let Some(path) = session_file.map(str::trim).filter(|path| !path.is_empty()) {
 		return PathBuf::from(path);
@@ -204,8 +185,9 @@ fn load_session(path: &Path) -> Result<SessionSecret, String> {
 	SessionSecret::from_owner_input(token.trim().to_owned()).map_err(|_| invalid())
 }
 
-/// Atomic (temp file + rename), owner-only on Unix. The file holds the raw token:
-/// whoever can read it owns the account, so it is never written world-readable.
+/// Atomic (temp file + rename). On Unix the temp file is forced to 0600 before
+/// the token is written, even if a stale temp file already existed with a looser
+/// mode; whoever can read the session file owns the account.
 fn save_session(path: &Path, secret: &SessionSecret) -> std::io::Result<()> {
 	if let Some(parent) = path
 		.parent()
@@ -215,7 +197,12 @@ fn save_session(path: &Path, secret: &SessionSecret) -> std::io::Result<()> {
 		#[cfg(unix)]
 		{
 			use std::os::unix::fs::PermissionsExt as _;
-			let _ = fs::set_permissions(parent, fs::Permissions::from_mode(0o700));
+			if let Err(error) = fs::set_permissions(parent, fs::Permissions::from_mode(0o700)) {
+				eprintln!(
+					"serein-headless: could not restrict session directory {}: {error}",
+					parent.display()
+				);
+			}
 		}
 	}
 	let temp = path.with_extension(format!("tmp{}", std::process::id()));
@@ -228,6 +215,11 @@ fn save_session(path: &Path, secret: &SessionSecret) -> std::io::Result<()> {
 			options.mode(0o600);
 		}
 		let mut file = options.open(&temp)?;
+		#[cfg(unix)]
+		{
+			use std::os::unix::fs::PermissionsExt as _;
+			file.set_permissions(fs::Permissions::from_mode(0o600))?;
+		}
 		file.write_all(secret.expose().as_bytes())?;
 		file.write_all(b"\n")?;
 		file.sync_all()
@@ -245,7 +237,6 @@ fn save_session(path: &Path, secret: &SessionSecret) -> std::io::Result<()> {
 	})
 }
 
-/// Terminal QR: two module rows per text row via half blocks, four-module quiet zone.
 /// Dark modules are full/half blocks; the caller paints black-on-white with ANSI so the
 /// code scans regardless of the terminal theme.
 fn render_qr(url: &str) -> Result<Vec<String>, String> {
@@ -319,11 +310,6 @@ const CAPTCHA_CSP: &str = "default-src 'none'; \
 	img-src data: https://hcaptcha.com https://*.hcaptcha.com; \
 	base-uri 'none'; form-action 'none'";
 
-/// The page the owner opens to solve Discord's hCaptcha challenge themselves.
-/// Mirrors the desktop captcha page (`crates/platform/src/captcha.html`/`.js`):
-/// explicit render, `setData` for rqdata, execute-on-click when invisible, and the
-/// same solution length/charset validation. The only difference is delivery: the
-/// solution is POSTed back to this same capability path instead of over IPC.
 /// Challenge material reaches the page only as JSON with `<` escaped, so it can
 /// never break out of the inline script element.
 fn captcha_page(sitekey: &str, rqdata: Option<&str>, invisible: bool) -> String {
@@ -453,9 +439,6 @@ fn captcha_route(method: &str, path: &str, capability: &str) -> CaptchaRoute {
 	}
 }
 
-/// Parses `{"solution": "..."}` from a bounded body. Anything else — malformed
-/// JSON, a missing/non-string field, or a value `Solution::new` rejects — is
-/// invalid and the server keeps waiting.
 fn parse_solution_body(body: &[u8]) -> Option<Solution> {
 	if body.is_empty() || body.len() > CAPTCHA_HTTP_LIMIT {
 		return None;
@@ -465,9 +448,6 @@ fn parse_solution_body(body: &[u8]) -> Option<Solution> {
 	Solution::new(solution.to_owned())
 }
 
-/// Parses an HTTP request head (request line + headers, without the final blank
-/// line) into method, path and declared body length. Chunked bodies and other
-/// shapes this one-shot server never needs are rejected.
 fn parse_request_head(head: &[u8]) -> Option<(String, String, Option<usize>)> {
 	let head = std::str::from_utf8(head).ok()?;
 	let mut lines = head.split("\r\n");
@@ -516,8 +496,6 @@ fn http_response(status: &str, content_type: &str, body: &[u8]) -> Vec<u8> {
 	response
 }
 
-/// Serves one connection. Returns the solved solution only for a valid POST on
-/// the capability path; every other outcome answers (or just closes) and the
 /// caller keeps waiting. Nothing about the request is logged: the path carries
 /// the capability and the body carries the solution.
 async fn handle_captcha_connection(
@@ -529,7 +507,6 @@ async fn handle_captcha_connection(
 	let read_timeout = std::time::Duration::from_secs(10);
 	let mut buffer = Vec::new();
 	let mut chunk = [0u8; 4096];
-	// Read until the header block ends, bounded.
 	let head_end = loop {
 		if let Some(position) = buffer.windows(4).position(|window| window == b"\r\n\r\n") {
 			break position + 4;
@@ -701,8 +678,6 @@ async fn solve_captcha(challenge: Challenge, port: u16) -> Result<Solved, String
 		let stream = match accepted {
 			Ok((stream, _peer)) => stream,
 			Err(_) => {
-				// Transient accept failure; brief pause so it cannot spin, the
-				// deadline above still bounds the wait.
 				tokio::time::sleep(std::time::Duration::from_millis(100)).await;
 				continue;
 			}
@@ -893,9 +868,6 @@ struct Record<'a> {
 	attachments: Vec<AttachmentRecord<'a>>,
 }
 
-/// Downstream hook for one message that passed the channel/guild filter. The default
-/// implementation writes one flushed NDJSON line to stdout; plug webhook/socket execution
-/// in here without touching the Gateway loop.
 async fn on_target_message(
 	received_at_unix_ms: u64,
 	guild_id: u64,
@@ -913,7 +885,6 @@ async fn on_target_message(
 			.username
 			.as_deref()
 			.unwrap_or(&message.author.name),
-		// Webhook and bot authors are kept on purpose: alerts often arrive through them.
 		is_bot: message.author.kind != AccountKind::Human || message.author.webhook,
 		content: &message.content,
 		embeds: message
@@ -1241,7 +1212,7 @@ async fn main() -> ExitCode {
 					emit_guild.store(guild.0, Ordering::Relaxed);
 				}
 			}
-			// Hot path: numeric ID comparison before any cloning or formatting.
+			// No author-kind filter: webhook and bot alerts are kept on purpose.
 			Event::Message(message) if message.channel.0 == target_channel => {
 				let guild = emit_guild.load(Ordering::Relaxed);
 				if guild != 0 && guild != target_guild {
@@ -1259,7 +1230,6 @@ async fn main() -> ExitCode {
 		Ok(())
 	};
 
-	// No member-list subscription: keep the sender alive for the session's lifetime.
 	let (_subscriptions, subscription_receiver) = watch::channel(None);
 	let mut gateway = tokio::spawn(discord_gateway::run(
 		secret,
@@ -1393,6 +1363,24 @@ mod tests {
 		let _ = fs::remove_dir_all(&dir);
 	}
 
+	#[cfg(unix)]
+	#[test]
+	fn session_save_forces_owner_only_over_stale_temp_file() {
+		use std::os::unix::fs::PermissionsExt as _;
+		let dir = env::temp_dir().join(format!("serein-headless-stale-{}", std::process::id()));
+		let path = dir.join("session");
+		fs::create_dir_all(&dir).expect("dir");
+		let temp = path.with_extension(format!("tmp{}", std::process::id()));
+		fs::write(&temp, "stale").expect("stale temp");
+		fs::set_permissions(&temp, fs::Permissions::from_mode(0o644)).expect("loosen");
+		let secret = SessionSecret::from_owner_input("synthetic-token.not-a-credential".to_owned())
+			.expect("synthetic token shape");
+		save_session(&path, &secret).expect("save");
+		let mode = fs::metadata(&path).expect("metadata").permissions().mode();
+		assert_eq!(mode & 0o777, 0o600);
+		let _ = fs::remove_dir_all(&dir);
+	}
+
 	#[test]
 	fn qr_rendering_has_quiet_zone_and_square_modules() {
 		let lines = render_qr("https://discord.com/ra/AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA")
@@ -1403,7 +1391,6 @@ mod tests {
 			"at least version 3 plus quiet zone: {width}"
 		);
 		assert!(lines.iter().all(|line| line.chars().count() == width));
-		// Top quiet rows are blank; some row carries dark modules.
 		assert!(lines[0].trim().is_empty() && lines[1].trim().is_empty());
 		assert!(lines.iter().any(|line| line.contains('\u{2588}')));
 	}
@@ -1428,7 +1415,6 @@ mod tests {
 			Some("rq</script>data\"&<>"),
 			true,
 		);
-		// Only the page's own closing script tag may appear literally.
 		assert_eq!(page.matches("</script>").count(), 1);
 		assert!(!page.contains("alert(1)</script>"));
 		assert!(page.contains("\\u003c/script\\u003e"));
@@ -1437,7 +1423,6 @@ mod tests {
 		assert!(page.contains("connect-src 'self' https://hcaptcha.com"));
 		assert!(page.contains("https://js.hcaptcha.com/1/api.js?onload=sereinCaptchaLoaded"));
 		assert!(page.contains("\"invisible\":true"));
-		// No external assets beyond hCaptcha.
 		assert!(!page.contains("src=\"http") && !page.contains("href=\"http"));
 	}
 
@@ -1545,14 +1530,12 @@ mod tests {
 			})
 		};
 
-		// Wrong path: 404, no solution, server would keep waiting.
 		let task = serve_once(listener, capability.clone(), page.clone());
 		let response = exchange(address, "GET / HTTP/1.1\r\nHost: 127.0.0.1\r\n\r\n").await;
 		assert!(response.starts_with("HTTP/1.1 404"), "{response}");
 		let (listener, solution) = task.await.expect("server task");
 		assert!(solution.is_none());
 
-		// Capability path: the page, with CSP header.
 		let task = serve_once(listener, capability.clone(), page.clone());
 		let response = exchange(
 			address,
@@ -1565,7 +1548,6 @@ mod tests {
 		let (listener, solution) = task.await.expect("server task");
 		assert!(solution.is_none());
 
-		// Invalid solution: 400 and still waiting.
 		let task = serve_once(listener, capability.clone(), page.clone());
 		let body = r#"{"solution":""}"#;
 		let response = exchange(
@@ -1580,7 +1562,6 @@ mod tests {
 		let (listener, solution) = task.await.expect("server task");
 		assert!(solution.is_none());
 
-		// Valid solution: 200 and handed back exactly once.
 		let task = serve_once(listener, capability.clone(), page);
 		let body = r#"{"solution":"P1_synthetic-solution"}"#;
 		let response = exchange(
