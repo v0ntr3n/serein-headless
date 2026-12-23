@@ -107,6 +107,7 @@ jobs:
             dist/serein-headless-x86_64-linux
             dist/serein-headless-deploy.tar.gz
           if-no-files-found: error
+          retention-days: 1
 
   build-windows:
     name: Build release (x86_64 Windows)
@@ -192,6 +193,7 @@ jobs:
           name: release-windows
           path: dist/serein-headless-x86_64-windows.exe
           if-no-files-found: error
+          retention-days: 1
 
   publish:
     name: Publish GitHub release
