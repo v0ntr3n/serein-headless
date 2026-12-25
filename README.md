@@ -43,6 +43,11 @@ file, else QR sign-in. `--login-qr` (or `LOGIN_QR=1`) forces a fresh QR
 sign-in and overwrites the saved session; `--logout` deletes it. Expired codes
 renew automatically a few times.
 
+> **Discord ToS caveat:** Using `DISCORD_USER_TOKEN` (a user-account token)
+> with an unofficial client violates Discord's Terms of Service and can result
+> in account challenges, suspension, or termination. Use at your own risk —
+> prefer a dedicated account and never share or commit the token.
+
 ### If Discord asks for a captcha
 
 Sometimes Discord answers the QR exchange with an hCaptcha challenge. The
