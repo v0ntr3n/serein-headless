@@ -100,7 +100,7 @@ jobs:
           ls -lh dist/
 
       - name: Upload Linux assets
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@v7
         with:
           name: release-linux
           path: |
@@ -188,7 +188,7 @@ jobs:
           Get-ChildItem dist
 
       - name: Upload Windows asset
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@v7
         with:
           name: release-windows
           path: dist/serein-headless-x86_64-windows.exe
