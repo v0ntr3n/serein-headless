@@ -97,7 +97,7 @@ jobs:
           ls -lh dist/
 
       - name: Upload binary artifact
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@v7
         with:
           name: serein-headless-x86_64-linux
           path: serein/target/release/serein-headless
@@ -105,7 +105,7 @@ jobs:
           retention-days: 1
 
       - name: Upload deploy bundle artifact
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@v7
         with:
           name: serein-headless-deploy
           path: dist/serein-headless-deploy.tar.gz
@@ -184,7 +184,7 @@ jobs:
           exit 0
 
       - name: Upload binary artifact
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@v7
         with:
           name: serein-headless-x86_64-windows
           path: serein/target/release/serein-headless.exe
